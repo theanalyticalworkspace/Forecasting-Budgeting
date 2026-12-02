@@ -1,0 +1,76 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    font-family: 'Times New Roman', Times, Georgia, serif !important;
+  }
+
+  html,
+  body {
+    font-family: 'Times New Roman', Times, Georgia, serif;
+    background-color: #f6f7f9;
+    color: #142033;
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  input,
+  select,
+  textarea,
+  button {
+    font-family: 'Times New Roman', Times, Georgia, serif;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.input-cell {
+  background-color: #fefce8;
+  border: 1px solid #cbd5e1;
+  color: #1e3a8a;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.input-cell:focus {
+  outline: none;
+  border-color: #1f304d;
+  box-shadow: 0 0 0 2px rgba(31, 48, 77, 0.12);
+}
+
+.calc-cell {
+  background-color: #f8fafc;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars for financial tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}
