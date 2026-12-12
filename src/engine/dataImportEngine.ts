@@ -1,4 +1,3 @@
-import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import {
   CurrencyCode,
@@ -318,51 +317,201 @@ export const TEMPLATE_METADATA: Record<
   },
 };
 
-export function parseCsvText(csvText: string): ParsedTabularDataset {
-  const wb = XLSX.read(csvText, { type: 'string', raw: true });
-  const sheetName = wb.SheetNames[0];
-  const sheet = wb.Sheets[sheetName];
-  return extractDatasetFromSheet(sheet);
+const FORMULA_ERROR_TOKENS = ['#NULL!', '#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'];
+
+/** A sheet as a grid of plain cell values, starting at its first used row and column. */
+interface CellGrid {
+  cells: unknown[][];
+  rawFormulaCells: ParsedTabularDataset['rawFormulaCells'];
 }
 
-export function parseSpreadsheetBuffer(buffer: ArrayBuffer): ParsedTabularDataset {
-  const wb = XLSX.read(buffer, { type: 'array', cellFormula: true });
-  // Prefer 'Data' sheet if present, else first sheet
-  const preferred =
-    wb.SheetNames.find((n) => n.toLowerCase() === 'data') ?? wb.SheetNames[0];
-  const sheet = wb.Sheets[preferred];
-  return extractDatasetFromSheet(sheet);
+function columnLetters(col: number): string {
+  let s = '';
+  for (let n = col; n > 0; n = Math.floor((n - 1) / 26)) {
+    s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  }
+  return s;
 }
 
-function extractDatasetFromSheet(sheet: XLSX.WorkSheet): ParsedTabularDataset {
-  const rawFormulaCells: Array<{ row: number; col: string; value: string }> = [];
-  const formulaErrors = ['#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'];
+function isErrorToken(value: unknown): value is string {
+  return typeof value === 'string' && FORMULA_ERROR_TOKENS.includes(value.trim());
+}
 
-  for (const addr of Object.keys(sheet)) {
-    if (addr.startsWith('!')) continue;
-    const cell = sheet[addr] as XLSX.CellObject;
-    if (cell.t === 'e' || (typeof cell.w === 'string' && formulaErrors.includes(cell.w.trim()))) {
-      rawFormulaCells.push({
-        row: XLSX.utils.decode_cell(addr).r + 1,
-        col: addr,
-        value: String(cell.w ?? cell.v ?? 'ERROR'),
-      });
-    } else if (cell.f && (cell.v === undefined || cell.v === null || cell.v === '')) {
-      // Uncached formula in CSV/XLSX: expose as string so validation catches unresolved formulas
-      cell.t = 's';
-      cell.v = `=${cell.f}`;
-      delete cell.f;
-    }
+/** Splits CSV text into rows of strings (RFC 4180 quoting; comma, semicolon or tab separated). */
+function splitCsv(text: string): string[][] {
+  let body = text.replace(/^﻿/, '');
+  let sep: string | undefined;
+  const sepLine = body.match(/^sep=(.)\r?\n/i);
+  if (sepLine) {
+    sep = sepLine[1];
+    body = body.slice(sepLine[0].length);
+  }
+  if (!sep) {
+    // Pick the separator that occurs most often in the header line (outside quotes).
+    const firstLine = (body.split(/\r\n|\n|\r/)[0] ?? '').replace(/"[^"]*"/g, '');
+    const counts = [',', ';', '\t'].map((c) => [c, firstLine.split(c).length - 1] as const);
+    sep = counts.reduce((best, cur) => (cur[1] > best[1] ? cur : best))[0];
   }
 
-  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
-    defval: '',
-    raw: true,
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (body[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === sep) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && body[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field !== '' || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function parseCsvText(csvText: string): ParsedTabularDataset {
+  const rawFormulaCells: ParsedTabularDataset['rawFormulaCells'] = [];
+  const cells = splitCsv(csvText).map((fields, r) =>
+    fields.map((value, c) => {
+      if (isErrorToken(value)) {
+        rawFormulaCells.push({ row: r + 1, col: `${columnLetters(c + 1)}${r + 1}`, value: value.trim() });
+        return null;
+      }
+      // CSV values stay as text; formulas such as "=SUM(A1:A2)" are kept so validation flags them.
+      return value === '' ? null : value;
+    })
+  );
+  return datasetFromGrid({ cells, rawFormulaCells });
+}
+
+type PlainCell = { value: unknown } | { error: string };
+
+/** Converts a stored cell value or cached formula result into a plain value. */
+function plainScalar(v: unknown): PlainCell {
+  if (v === null || v === undefined) return { value: null };
+  if (v instanceof Date) {
+    // ExcelJS dates are UTC midnight; keep the calendar date regardless of the browser's time zone.
+    if (isNaN(v.getTime())) return { value: null };
+    const y = v.getUTCFullYear();
+    const m = String(v.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(v.getUTCDate()).padStart(2, '0');
+    return { value: `${y}-${m}-${d}` };
+  }
+  if (typeof v !== 'object') return isErrorToken(v) ? { error: v.trim() } : { value: v };
+
+  const obj = v as Record<string, unknown>;
+  if ('error' in obj) return { error: String(obj.error) };
+  if (Array.isArray(obj.richText)) {
+    return { value: (obj.richText as Array<{ text: string }>).map((t) => t.text).join('') };
+  }
+  if ('text' in obj) return { value: String(obj.text) }; // hyperlink
+  return { value: String(v) };
+}
+
+/** Turns an ExcelJS cell into a plain value, or reports it as a formula error. */
+function plainCellValue(cell: ExcelJS.Cell): PlainCell {
+  const v = cell.value as unknown;
+  if (v && typeof v === 'object' && ('formula' in v || 'sharedFormula' in v)) {
+    const result = (v as { result?: unknown }).result;
+    if (result === undefined || result === null || result === '') {
+      // No cached result: surface the formula text so validation reports it as unresolved.
+      return { value: `=${cell.formula}` };
+    }
+    return plainScalar(result);
+  }
+  return plainScalar(v);
+}
+
+export async function parseSpreadsheetBuffer(buffer: ArrayBuffer): Promise<ParsedTabularDataset> {
+  const sig = new Uint8Array(buffer, 0, Math.min(2, buffer.byteLength));
+  if (sig[0] !== 0x50 || sig[1] !== 0x4b) {
+    // .xlsx files are zip archives starting with "PK"; legacy .xls and other formats are not.
+    throw new Error('Only .xlsx and .csv files are supported. Re-save the file as .xlsx (Excel Workbook) and try again.');
+  }
+
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(buffer);
+  // Prefer 'Data' sheet if present, else first sheet
+  const sheet =
+    wb.worksheets.find((ws) => ws.name.toLowerCase() === 'data') ?? wb.worksheets[0];
+  if (!sheet) return { headers: [], rows: [], rawFormulaCells: [] };
+
+  const rawFormulaCells: ParsedTabularDataset['rawFormulaCells'] = [];
+  let minRow = Infinity;
+  let minCol = Infinity;
+  const values = new Map<string, unknown>();
+  sheet.eachRow({ includeEmpty: false }, (row, r) => {
+    row.eachCell({ includeEmpty: false }, (cell, c) => {
+      const plain = plainCellValue(cell);
+      if ('error' in plain) {
+        rawFormulaCells.push({ row: r, col: cell.address, value: plain.error });
+        return;
+      }
+      if (plain.value === null || plain.value === '') return;
+      values.set(`${r}:${c}`, plain.value);
+      minRow = Math.min(minRow, r);
+      minCol = Math.min(minCol, c);
+    });
   });
-  const headers =
-    rows.length > 0
-      ? Object.keys(rows[0])
-      : ((XLSX.utils.sheet_to_json(sheet, { header: 1 })[0] as string[]) ?? []);
+  if (values.size === 0) return { headers: [], rows: [], rawFormulaCells };
+
+  const cells: unknown[][] = [];
+  for (const [key, value] of values) {
+    const [r, c] = key.split(':').map(Number);
+    (cells[r - minRow] ??= [])[c - minCol] = value;
+  }
+  return datasetFromGrid({ cells, rawFormulaCells });
+}
+
+function datasetFromGrid(grid: CellGrid): ParsedTabularDataset {
+  const { cells, rawFormulaCells } = grid;
+  const width = cells.reduce((w, r) => Math.max(w, r?.length ?? 0), 0);
+  const isEmpty = (v: unknown) => v === null || v === undefined || v === '';
+
+  // Header names follow the usual spreadsheet-to-JSON conventions: blank -> __EMPTY, repeats -> name_1.
+  const headerRow = cells[0] ?? [];
+  const seen = new Map<string, number>();
+  const headers: string[] = [];
+  for (let c = 0; c < width; c++) {
+    const base = isEmpty(headerRow[c]) ? '__EMPTY' : String(headerRow[c]);
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    headers.push(count === 0 ? base : `${base}_${count}`);
+  }
+
+  const rows: Array<Record<string, unknown>> = [];
+  for (let r = 1; r < cells.length; r++) {
+    const line = cells[r] ?? [];
+    if (headers.every((_, c) => isEmpty(line[c]))) continue; // skip blank rows
+    const record: Record<string, unknown> = {};
+    headers.forEach((h, c) => {
+      record[h] = isEmpty(line[c]) ? '' : line[c];
+    });
+    rows.push(record);
+  }
 
   let detectedCurrency: string | undefined;
   if (rows.length > 0) {

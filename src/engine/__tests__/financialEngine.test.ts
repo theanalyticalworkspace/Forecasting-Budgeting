@@ -1,9 +1,11 @@
+import ExcelJS from 'exceljs';
 import { describe, expect, it } from 'vitest';
 import { createBlankProject, createSampleCaseStudyProject } from '../../data/projectFactory';
 import { analyzeBudget, computeFlexibleLineAmount } from '../budgetEngine';
 import {
   autoSuggestMapping,
   parseCsvText,
+  parseSpreadsheetBuffer,
   validateAndTransformImport,
 } from '../dataImportEngine';
 import { buildExcelWorkbook } from '../excelExportEngine';
@@ -308,5 +310,60 @@ describe('Data Import Validation & Excel/PDF Exports', () => {
     expect(doc.getNumberOfPages()).toBeGreaterThanOrEqual(5);
     const out = doc.output('arraybuffer');
     expect(out.byteLength).toBeGreaterThan(5000);
+  });
+});
+
+describe('Spreadsheet & CSV parsing', () => {
+  it('parses quoted CSV fields, semicolons, BOM, CRLF, blank rows and error cells', () => {
+    const csv = '\uFEFFperiod;note;productRevenue\r\n2026-01;"Q1; ""launch""\nmonth";100\r\n\r\n2026-02;;#DIV/0!\r\n';
+    const parsed = parseCsvText(csv);
+    expect(parsed.headers).toEqual(['period', 'note', 'productRevenue']);
+    expect(parsed.rows).toEqual([
+      { period: '2026-01', note: 'Q1; "launch"\nmonth', productRevenue: '100' },
+      { period: '2026-02', note: '', productRevenue: '' },
+    ]);
+    expect(parsed.rawFormulaCells).toEqual([{ row: 4, col: 'C4', value: '#DIV/0!' }]);
+  });
+
+  it('names blank and repeated CSV headers like the previous parser', () => {
+    const parsed = parseCsvText('period,,amount,amount\n2026-01,x,1,2');
+    expect(parsed.headers).toEqual(['period', '__EMPTY', 'amount', 'amount_1']);
+  });
+
+  it('reads an .xlsx Data sheet: values, dates, cached formulas, missing results and errors', async () => {
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('Notes').getCell('A1').value = 'ignore me';
+    const ws = wb.addWorksheet('Data');
+    // Table starts at B2 to check that the used range is found
+    ws.getRow(2).values = [undefined, 'Period', 'productRevenue', 'salariesWages', 'currency'];
+    ws.getRow(3).values = [undefined, new Date(Date.UTC(2026, 0, 1)), 1000, { formula: 'C3*0.4', result: 400 }, 'USD'];
+    ws.getRow(4).values = [undefined, '2026-02', { formula: 'C3*2' }, { error: '#REF!' }, 'USD'];
+    ws.getRow(5).values = [undefined, { richText: [{ text: '2026-' }, { text: '03' }] }, 1200, 450, 'USD'];
+    const buffer = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    const parsed = await parseSpreadsheetBuffer(buffer);
+    expect(parsed.headers).toEqual(['Period', 'productRevenue', 'salariesWages', 'currency']);
+    expect(parsed.rows).toEqual([
+      { Period: '2026-01-01', productRevenue: 1000, salariesWages: 400, currency: 'USD' },
+      { Period: '2026-02', productRevenue: '=C3*2', salariesWages: '', currency: 'USD' },
+      { Period: '2026-03', productRevenue: 1200, salariesWages: 450, currency: 'USD' },
+    ]);
+    expect(parsed.rawFormulaCells).toEqual([{ row: 4, col: 'D4', value: '#REF!' }]);
+    expect(parsed.detectedCurrency).toBe('USD');
+
+    const { records, issues } = validateAndTransformImport(
+      parsed,
+      autoSuggestMapping(parsed.headers),
+      'historical',
+      'USD'
+    );
+    expect(records.map((r) => r.period)).toEqual(['2026-01', '2026-03']);
+    expect(issues.some((i) => i.message.includes('Unresolved formula'))).toBe(true);
+    expect(issues.some((i) => i.message.includes('#REF!'))).toBe(true);
+  });
+
+  it('rejects files that are not .xlsx with a clear message', async () => {
+    const legacyXlsHeader = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).buffer;
+    await expect(parseSpreadsheetBuffer(legacyXlsHeader)).rejects.toThrow(/Only \.xlsx and \.csv/);
   });
 });

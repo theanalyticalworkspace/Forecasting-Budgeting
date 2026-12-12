@@ -196,7 +196,7 @@ export const DataManagerWorkspace: React.FC = () => {
         ds = parseCsvText(txt);
       } else {
         const buf = await file.arrayBuffer();
-        ds = parseSpreadsheetBuffer(buf);
+        ds = await parseSpreadsheetBuffer(buf);
       }
       setParsedDataset(ds);
       setMapping(autoSuggestMapping(ds.headers));
@@ -471,7 +471,7 @@ export const DataManagerWorkspace: React.FC = () => {
                   <span>{fileName || 'Choose Excel or CSV File'}</span>
                   <input
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx"
                     onChange={handleFileUpload}
                     className="hidden"
                   />

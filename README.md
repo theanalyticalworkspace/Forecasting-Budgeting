@@ -16,7 +16,7 @@ A web-based Financial Planning & Analysis (FP&A) platform integrating financial 
 ## Tech Stack
 
 - **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons, Recharts
-- **Import / Export**: ExcelJS, SheetJS (`xlsx`), jsPDF, `jspdf-autotable`
+- **Import / Export**: ExcelJS, jsPDF, `jspdf-autotable`
 - **Testing**: Vitest
 
 ## Project Structure
